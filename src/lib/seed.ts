@@ -9,6 +9,133 @@ function makeHash(parts: (string | number)[]): string {
     .digest("hex");
 }
 
+export function seedMinimalDefaults(db: DatabaseSync): void {
+  const distCount = db
+    .prepare("SELECT COUNT(*) as cnt FROM distributors")
+    .get() as { cnt: number };
+
+  if (distCount.cnt === 0) {
+    const insertDist = db.prepare(`
+      INSERT INTO distributors (name, code, default_currency, column_mapping_json, is_active)
+      VALUES (?, ?, ?, ?, 1)
+    `);
+    insertDist.run(
+      "Believe Digital",
+      "believe",
+      "EUR",
+      JSON.stringify({
+        reporting_period: "Bulan laporan",
+        platform: "Platform",
+        artist: "Nama Artis",
+        track_title: "Judul track",
+        isrc: "ISRC",
+        streams: "Kuantias",
+        gross_royalty: "",
+        net_royalty: "Pendapatan Bersih",
+        currency: "Mata Uang Pembayaran Klien",
+        territory: "Negara",
+      })
+    );
+    insertDist.run(
+      "TuneCore",
+      "tunecore",
+      "USD",
+      JSON.stringify({
+        reporting_period: "Reporting Period",
+        platform: "Store Name",
+        artist: "Artist",
+        track_title: "Song Title",
+        isrc: "ISRC",
+        streams: "Units Sold",
+        gross_royalty: "Gross Revenue",
+        net_royalty: "Net Revenue",
+        currency: "Currency",
+        territory: "Country of Sale",
+      })
+    );
+    insertDist.run(
+      "DistroKid",
+      "distrokid",
+      "USD",
+      JSON.stringify({
+        reporting_period: "Sale Month",
+        platform: "Store",
+        artist: "Artist",
+        track_title: "Title",
+        isrc: "ISRC",
+        streams: "Quantity",
+        gross_royalty: "Earnings (USD)",
+        net_royalty: "Earnings (USD)",
+        currency: "Currency",
+        territory: "Country",
+      })
+    );
+    insertDist.run(
+      "The Orchard",
+      "orchard",
+      "IDR",
+      JSON.stringify({
+        reporting_period: "Period",
+        platform: "DSP",
+        artist: "Primary Artist",
+        track_title: "Track",
+        isrc: "ISRC",
+        streams: "Streams",
+        gross_royalty: "Gross IDR",
+        net_royalty: "Net IDR",
+        currency: "Currency",
+        territory: "Territory",
+      })
+    );
+  }
+
+  const settingCount = db
+    .prepare("SELECT COUNT(*) as cnt FROM app_settings")
+    .get() as { cnt: number };
+
+  if (settingCount.cnt === 0) {
+    const insertSetting = db.prepare(`
+      INSERT INTO app_settings (key, value_json, updated_by) VALUES (?, ?, NULL)
+    `);
+    insertSetting.run(
+      "label_info",
+      JSON.stringify({
+        label_name: "TIGAPULUHSATU Records",
+        legal_entity: "PT Tiga Puluh Satu Musik Indonesia",
+        email: "royalties@tigapuluhsatu.id",
+        address: "Jl. Kemang Raya No. 31, Jakarta Selatan 12730",
+        tax_id: "",
+      })
+    );
+    insertSetting.run(
+      "currency_settings",
+      JSON.stringify({
+        primary_currency: "IDR",
+        display_format: "Rp12.500.000",
+        default_usd_to_idr: 15850,
+        lock_historical_rates: true,
+      })
+    );
+    insertSetting.run(
+      "royalty_settings",
+      JSON.stringify({
+        default_artist_percentage: 90,
+        default_label_percentage: 10,
+        minimum_payout_idr: 500000,
+        auto_detect_duplicates: true,
+      })
+    );
+    insertSetting.run(
+      "notification_settings",
+      JSON.stringify({
+        notify_on_import: true,
+        notify_on_payout: true,
+        notify_on_split_change: true,
+      })
+    );
+  }
+}
+
 export function seedDatabase(db: DatabaseSync): void {
   const existingUsers = db
     .prepare("SELECT COUNT(*) as cnt FROM users")

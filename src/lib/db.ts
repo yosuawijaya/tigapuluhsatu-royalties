@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "fs";
 import path from "path";
 import { SCHEMA_SQL } from "./schema";
-import { seedDatabase } from "./seed";
+import { seedDatabase, seedMinimalDefaults } from "./seed";
 
 const globalForDb = globalThis as unknown as {
   __tigapuluhsatuDb?: DatabaseSync;
@@ -26,7 +26,11 @@ export function createDatabase(dbPath?: string): DatabaseSync {
     db.exec("PRAGMA journal_mode = WAL;");
   }
   db.exec(SCHEMA_SQL);
-  seedDatabase(db);
+  if (target === ":memory:") {
+    seedDatabase(db);
+  } else {
+    seedMinimalDefaults(db);
+  }
   return db;
 }
 
