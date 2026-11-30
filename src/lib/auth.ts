@@ -30,9 +30,9 @@ export async function getSessionUser(
   const db = dbOverride ?? getDb();
   const row = db
     .prepare(
-      "SELECT id, name, email, role, artist_id, is_active FROM users WHERE id = ?"
+      "SELECT id, name, email, role, artist_id, is_active FROM users WHERE id = ? OR lower(email) = ?"
     )
-    .get(decoded.id) as
+    .get(decoded.id, decoded.email.trim().toLowerCase()) as
     | {
         id: number;
         name: string;
@@ -43,15 +43,41 @@ export async function getSessionUser(
       }
     | undefined;
 
-  if (!row || !row.is_active) return null;
+  if (row) {
+    if (!row.is_active) return null;
+    return {
+      id: row.id,
+      name: row.name,
+      email: row.email,
+      role: row.role,
+      artist_id: row.artist_id,
+    };
+  }
 
-  return {
-    id: row.id,
-    name: row.name,
-    email: row.email,
-    role: row.role,
-    artist_id: row.artist_id,
-  };
+  // Re-hydrate verified JWT user into fresh serverless /tmp SQLite instances (e.g. Vercel).
+  try {
+    const inserted = db
+      .prepare(
+        `INSERT INTO users (name, email, password_hash, role, artist_id, is_active)
+         VALUES (?, ?, 'jwt-rehydrated', ?, ?, 1)`
+      )
+      .run(
+        decoded.name || decoded.email.split("@")[0],
+        decoded.email.trim().toLowerCase(),
+        decoded.role,
+        decoded.artist_id
+      );
+
+    return {
+      id: Number(inserted.lastInsertRowid),
+      name: decoded.name || decoded.email.split("@")[0],
+      email: decoded.email.trim().toLowerCase(),
+      role: decoded.role,
+      artist_id: decoded.artist_id,
+    };
+  } catch {
+    return decoded;
+  }
 }
 
 export function isAdminRole(role: UserRole): boolean {
