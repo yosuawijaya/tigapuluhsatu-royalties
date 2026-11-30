@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DbClient } from "./db";
 
 export interface ResolvedSplit {
   splitId: number | null;
@@ -13,29 +13,30 @@ export interface ResolvedSplit {
  * 2. Release-level split
  * 3. Artist default split
  */
-export function resolveRoyaltySplit(
-  db: DatabaseSync,
+export async function resolveRoyaltySplit(
+  db: DbClient,
   params: {
     artistId: number;
     releaseId?: number | null;
     trackId?: number | null;
   }
-): ResolvedSplit {
+): Promise<ResolvedSplit> {
   if (params.trackId) {
-    const trackSplit = db
-      .prepare(
-        `SELECT id, artist_percentage, label_percentage
-         FROM royalty_splits
-         WHERE scope_type = 'track' AND track_id = ? AND status = 'active'
-         ORDER BY effective_date DESC, id DESC LIMIT 1`
-      )
-      .get(params.trackId) as
-      | { id: number; artist_percentage: number; label_percentage: number }
-      | undefined;
+    const trackSplit = await db.get<{
+      id: number;
+      artist_percentage: number;
+      label_percentage: number;
+    }>(
+      `SELECT id, artist_percentage, label_percentage
+       FROM royalty_splits
+       WHERE scope_type = 'track' AND track_id = ? AND status = 'active'
+       ORDER BY effective_date DESC, id DESC LIMIT 1`,
+      [params.trackId]
+    );
 
     if (trackSplit) {
       return {
-        splitId: trackSplit.id,
+        splitId: Number(trackSplit.id),
         scope: "track",
         artistPercentage: Number(trackSplit.artist_percentage),
         labelPercentage: Number(trackSplit.label_percentage),
@@ -44,20 +45,21 @@ export function resolveRoyaltySplit(
   }
 
   if (params.releaseId) {
-    const releaseSplit = db
-      .prepare(
-        `SELECT id, artist_percentage, label_percentage
-         FROM royalty_splits
-         WHERE scope_type = 'release' AND release_id = ? AND status = 'active'
-         ORDER BY effective_date DESC, id DESC LIMIT 1`
-      )
-      .get(params.releaseId) as
-      | { id: number; artist_percentage: number; label_percentage: number }
-      | undefined;
+    const releaseSplit = await db.get<{
+      id: number;
+      artist_percentage: number;
+      label_percentage: number;
+    }>(
+      `SELECT id, artist_percentage, label_percentage
+       FROM royalty_splits
+       WHERE scope_type = 'release' AND release_id = ? AND status = 'active'
+       ORDER BY effective_date DESC, id DESC LIMIT 1`,
+      [params.releaseId]
+    );
 
     if (releaseSplit) {
       return {
-        splitId: releaseSplit.id,
+        splitId: Number(releaseSplit.id),
         scope: "release",
         artistPercentage: Number(releaseSplit.artist_percentage),
         labelPercentage: Number(releaseSplit.label_percentage),
@@ -65,20 +67,21 @@ export function resolveRoyaltySplit(
     }
   }
 
-  const artistSplit = db
-    .prepare(
-      `SELECT id, artist_percentage, label_percentage
-       FROM royalty_splits
-       WHERE scope_type = 'artist' AND artist_id = ? AND status = 'active'
-       ORDER BY effective_date DESC, id DESC LIMIT 1`
-    )
-    .get(params.artistId) as
-    | { id: number; artist_percentage: number; label_percentage: number }
-    | undefined;
+  const artistSplit = await db.get<{
+    id: number;
+    artist_percentage: number;
+    label_percentage: number;
+  }>(
+    `SELECT id, artist_percentage, label_percentage
+     FROM royalty_splits
+     WHERE scope_type = 'artist' AND artist_id = ? AND status = 'active'
+     ORDER BY effective_date DESC, id DESC LIMIT 1`,
+    [params.artistId]
+  );
 
   if (artistSplit) {
     return {
-      splitId: artistSplit.id,
+      splitId: Number(artistSplit.id),
       scope: "artist",
       artistPercentage: Number(artistSplit.artist_percentage),
       labelPercentage: Number(artistSplit.label_percentage),
@@ -100,10 +103,14 @@ export function calculateSplitAmounts(
 ): { artistEarningsIdr: number; labelEarningsIdr: number } {
   const totalPct = artistPercentage + labelPercentage;
   if (Math.abs(totalPct - 100) > 0.01) {
-    throw new Error(`Invalid split percentages: ${artistPercentage}% + ${labelPercentage}% != 100%`);
+    throw new Error(
+      `Invalid split percentages: ${artistPercentage}% + ${labelPercentage}% != 100%`
+    );
   }
   const roundedNet = Number(netRoyaltyIdr.toFixed(2));
-  const artistEarningsIdr = Number(((roundedNet * artistPercentage) / 100).toFixed(2));
+  const artistEarningsIdr = Number(
+    ((roundedNet * artistPercentage) / 100).toFixed(2)
+  );
   const labelEarningsIdr = Number((roundedNet - artistEarningsIdr).toFixed(2));
   return { artistEarningsIdr, labelEarningsIdr };
 }
@@ -135,43 +142,43 @@ export interface ArtistFinancialBalance {
   availableBalanceIdr: number;
 }
 
-export function getArtistBalance(
-  db: DatabaseSync,
+export async function getArtistBalance(
+  db: DbClient,
   artistId: number
-): ArtistFinancialBalance {
-  const ledger = db
-    .prepare(
-      `SELECT
-         COALESCE(SUM(rt.converted_idr_gross), 0) AS total_gross,
-         COALESCE(SUM(rt.converted_idr_net), 0) AS total_net,
-         COALESCE(SUM(ra.artist_earnings_idr), 0) AS artist_earnings
-       FROM royalty_allocations ra
-       JOIN royalty_transactions rt ON rt.id = ra.transaction_id
-       WHERE ra.artist_id = ?`
-    )
-    .get(artistId) as {
+): Promise<ArtistFinancialBalance> {
+  const ledger = (await db.get<{
     total_gross: number;
     total_net: number;
     artist_earnings: number;
-  };
+  }>(
+    `SELECT
+       COALESCE(SUM(rt.converted_idr_gross), 0) AS total_gross,
+       COALESCE(SUM(rt.converted_idr_net), 0) AS total_net,
+       COALESCE(SUM(ra.artist_earnings_idr), 0) AS artist_earnings
+     FROM royalty_allocations ra
+     JOIN royalty_transactions rt ON rt.id = ra.transaction_id
+     WHERE ra.artist_id = ?`,
+    [artistId]
+  )) ?? { total_gross: 0, total_net: 0, artist_earnings: 0 };
 
-  const adj = db
-    .prepare(
-      `SELECT COALESCE(SUM(artist_earnings_idr), 0) AS adj_total
-       FROM royalty_adjustments
-       WHERE artist_id = ?`
-    )
-    .get(artistId) as { adj_total: number };
+  const adj = (await db.get<{ adj_total: number }>(
+    `SELECT COALESCE(SUM(artist_earnings_idr), 0) AS adj_total
+     FROM royalty_adjustments
+     WHERE artist_id = ?`,
+    [artistId]
+  )) ?? { adj_total: 0 };
 
-  const payouts = db
-    .prepare(
-      `SELECT
-         COALESCE(SUM(CASE WHEN status = 'Paid' THEN amount_idr ELSE 0 END), 0) AS paid_total,
-         COALESCE(SUM(CASE WHEN status IN ('Pending', 'Processing') THEN amount_idr ELSE 0 END), 0) AS pending_total
-       FROM payouts
-       WHERE artist_id = ?`
-    )
-    .get(artistId) as { paid_total: number; pending_total: number };
+  const payouts = (await db.get<{
+    paid_total: number;
+    pending_total: number;
+  }>(
+    `SELECT
+       COALESCE(SUM(CASE WHEN status = 'Paid' THEN amount_idr ELSE 0 END), 0) AS paid_total,
+       COALESCE(SUM(CASE WHEN status IN ('Pending', 'Processing') THEN amount_idr ELSE 0 END), 0) AS pending_total
+     FROM payouts
+     WHERE artist_id = ?`,
+    [artistId]
+  )) ?? { paid_total: 0, pending_total: 0 };
 
   const netArtistEntitlementIdr =
     Number(ledger.artist_earnings) + Number(adj.adj_total);
@@ -179,7 +186,7 @@ export function getArtistBalance(
   const pendingPayoutsIdr = Number(payouts.pending_total);
   const availableBalanceIdr = Math.max(
     0,
-    netArtistEntitlementIdr - paidPayoutsIdr - pendingPayoutsIdr
+    Number((netArtistEntitlementIdr - paidPayoutsIdr - pendingPayoutsIdr).toFixed(2))
   );
 
   return {

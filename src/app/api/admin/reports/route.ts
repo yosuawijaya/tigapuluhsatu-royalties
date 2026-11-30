@@ -8,7 +8,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const { searchParams } = new URL(req.url);
   const reportType = searchParams.get("type") || "monthly";
   const from = searchParams.get("from") || "";
@@ -43,21 +43,20 @@ export async function GET(req: NextRequest) {
       { key: "artist_earnings_idr", label: "Artist Share (IDR)", format: "idr" },
       { key: "label_earnings_idr", label: "Label Share (IDR)", format: "idr" },
     ];
-    rows = db
-      .prepare(
-        `SELECT rt.reporting_period AS period,
-                COALESCE(SUM(rt.streams), 0) AS streams,
-                COALESCE(SUM(rt.converted_idr_gross), 0) AS gross_idr,
-                COALESCE(SUM(rt.converted_idr_net), 0) AS net_idr,
-                COALESCE(SUM(ra.artist_earnings_idr), 0) AS artist_earnings_idr,
-                COALESCE(SUM(ra.label_earnings_idr), 0) AS label_earnings_idr
-         FROM royalty_transactions rt
-         JOIN royalty_allocations ra ON ra.transaction_id = rt.id
-         WHERE ${whereSql}
-         GROUP BY rt.reporting_period
-         ORDER BY rt.reporting_period DESC`
-      )
-      .all(...params);
+    rows = await db.all(
+      `SELECT rt.reporting_period AS period,
+              COALESCE(SUM(rt.streams), 0) AS streams,
+              COALESCE(SUM(rt.converted_idr_gross), 0) AS gross_idr,
+              COALESCE(SUM(rt.converted_idr_net), 0) AS net_idr,
+              COALESCE(SUM(ra.artist_earnings_idr), 0) AS artist_earnings_idr,
+              COALESCE(SUM(ra.label_earnings_idr), 0) AS label_earnings_idr
+       FROM royalty_transactions rt
+       JOIN royalty_allocations ra ON ra.transaction_id = rt.id
+       WHERE ${whereSql}
+       GROUP BY rt.reporting_period
+       ORDER BY rt.reporting_period DESC`,
+      params
+    );
   } else if (reportType === "artist") {
     columns = [
       { key: "artist_name", label: "Artist", format: "text" },
@@ -66,21 +65,20 @@ export async function GET(req: NextRequest) {
       { key: "artist_earnings_idr", label: "Artist Earnings (IDR)", format: "idr" },
       { key: "label_earnings_idr", label: "Label Earnings (IDR)", format: "idr" },
     ];
-    rows = db
-      .prepare(
-        `SELECT a.stage_name AS artist_name,
-                COALESCE(SUM(rt.streams), 0) AS streams,
-                COALESCE(SUM(rt.converted_idr_net), 0) AS net_idr,
-                COALESCE(SUM(ra.artist_earnings_idr), 0) AS artist_earnings_idr,
-                COALESCE(SUM(ra.label_earnings_idr), 0) AS label_earnings_idr
-         FROM royalty_transactions rt
-         JOIN royalty_allocations ra ON ra.transaction_id = rt.id
-         JOIN artists a ON a.id = rt.artist_id
-         WHERE ${whereSql}
-         GROUP BY a.id
-         ORDER BY net_idr DESC`
-      )
-      .all(...params);
+    rows = await db.all(
+      `SELECT a.stage_name AS artist_name,
+              COALESCE(SUM(rt.streams), 0) AS streams,
+              COALESCE(SUM(rt.converted_idr_net), 0) AS net_idr,
+              COALESCE(SUM(ra.artist_earnings_idr), 0) AS artist_earnings_idr,
+              COALESCE(SUM(ra.label_earnings_idr), 0) AS label_earnings_idr
+       FROM royalty_transactions rt
+       JOIN royalty_allocations ra ON ra.transaction_id = rt.id
+       JOIN artists a ON a.id = rt.artist_id
+       WHERE ${whereSql}
+       GROUP BY a.id, a.stage_name
+       ORDER BY net_idr DESC`,
+      params
+    );
   } else if (reportType === "platform") {
     columns = [
       { key: "platform", label: "Platform", format: "text" },
@@ -89,20 +87,19 @@ export async function GET(req: NextRequest) {
       { key: "artist_earnings_idr", label: "Artist Earnings (IDR)", format: "idr" },
       { key: "label_earnings_idr", label: "Label Earnings (IDR)", format: "idr" },
     ];
-    rows = db
-      .prepare(
-        `SELECT rt.platform,
-                COALESCE(SUM(rt.streams), 0) AS streams,
-                COALESCE(SUM(rt.converted_idr_net), 0) AS net_idr,
-                COALESCE(SUM(ra.artist_earnings_idr), 0) AS artist_earnings_idr,
-                COALESCE(SUM(ra.label_earnings_idr), 0) AS label_earnings_idr
-         FROM royalty_transactions rt
-         JOIN royalty_allocations ra ON ra.transaction_id = rt.id
-         WHERE ${whereSql}
-         GROUP BY rt.platform
-         ORDER BY net_idr DESC`
-      )
-      .all(...params);
+    rows = await db.all(
+      `SELECT rt.platform,
+              COALESCE(SUM(rt.streams), 0) AS streams,
+              COALESCE(SUM(rt.converted_idr_net), 0) AS net_idr,
+              COALESCE(SUM(ra.artist_earnings_idr), 0) AS artist_earnings_idr,
+              COALESCE(SUM(ra.label_earnings_idr), 0) AS label_earnings_idr
+       FROM royalty_transactions rt
+       JOIN royalty_allocations ra ON ra.transaction_id = rt.id
+       WHERE ${whereSql}
+       GROUP BY rt.platform
+       ORDER BY net_idr DESC`,
+      params
+    );
   } else if (reportType === "track") {
     columns = [
       { key: "track_title", label: "Track Title", format: "text" },
@@ -112,21 +109,20 @@ export async function GET(req: NextRequest) {
       { key: "net_idr", label: "Net Royalty (IDR)", format: "idr" },
       { key: "artist_earnings_idr", label: "Artist Earnings (IDR)", format: "idr" },
     ];
-    rows = db
-      .prepare(
-        `SELECT t.title AS track_title, t.isrc, a.stage_name AS artist_name,
-                COALESCE(SUM(rt.streams), 0) AS streams,
-                COALESCE(SUM(rt.converted_idr_net), 0) AS net_idr,
-                COALESCE(SUM(ra.artist_earnings_idr), 0) AS artist_earnings_idr
-         FROM royalty_transactions rt
-         JOIN royalty_allocations ra ON ra.transaction_id = rt.id
-         JOIN tracks t ON t.id = rt.track_id
-         JOIN artists a ON a.id = rt.artist_id
-         WHERE ${whereSql}
-         GROUP BY t.id
-         ORDER BY net_idr DESC`
-      )
-      .all(...params);
+    rows = await db.all(
+      `SELECT t.title AS track_title, t.isrc, a.stage_name AS artist_name,
+              COALESCE(SUM(rt.streams), 0) AS streams,
+              COALESCE(SUM(rt.converted_idr_net), 0) AS net_idr,
+              COALESCE(SUM(ra.artist_earnings_idr), 0) AS artist_earnings_idr
+       FROM royalty_transactions rt
+       JOIN royalty_allocations ra ON ra.transaction_id = rt.id
+       JOIN tracks t ON t.id = rt.track_id
+       JOIN artists a ON a.id = rt.artist_id
+       WHERE ${whereSql}
+       GROUP BY t.id, t.title, t.isrc, a.stage_name
+       ORDER BY net_idr DESC`,
+      params
+    );
   } else if (reportType === "payout") {
     const pConds = ["1=1"];
     const pParams: (string | number)[] = [];
@@ -142,21 +138,20 @@ export async function GET(req: NextRequest) {
       { key: "status", label: "Status", format: "text" },
       { key: "amount_idr", label: "Amount (IDR)", format: "idr" },
     ];
-    rows = db
-      .prepare(
-        `SELECT p.payment_date, a.stage_name AS artist_name, p.payment_method,
-                p.payment_reference, p.status, p.amount_idr
-         FROM payouts p
-         JOIN artists a ON a.id = p.artist_id
-         WHERE ${pConds.join(" AND ")}
-         ORDER BY p.payment_date DESC, p.id DESC`
-      )
-      .all(...pParams);
+    rows = await db.all(
+      `SELECT p.payment_date, a.stage_name AS artist_name, p.payment_method,
+              p.payment_reference, p.status, p.amount_idr
+       FROM payouts p
+       JOIN artists a ON a.id = p.artist_id
+       WHERE ${pConds.join(" AND ")}
+       ORDER BY p.payment_date DESC, p.id DESC`,
+      pParams
+    );
   }
 
-  const artists = db
-    .prepare("SELECT id, stage_name FROM artists ORDER BY stage_name ASC")
-    .all();
+  const artists = await db.all(
+    "SELECT id, stage_name FROM artists ORDER BY stage_name ASC"
+  );
 
   return NextResponse.json({ reportType, columns, rows, artists });
 }

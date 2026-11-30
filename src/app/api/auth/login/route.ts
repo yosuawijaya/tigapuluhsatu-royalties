@@ -21,22 +21,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const db = getDb();
-    const user = db
-      .prepare(
-        "SELECT id, name, email, password_hash, role, artist_id, is_active FROM users WHERE lower(email) = ?"
-      )
-      .get(email) as
-      | {
-          id: number;
-          name: string;
-          email: string;
-          password_hash: string;
-          role: UserRole;
-          artist_id: number | null;
-          is_active: number;
-        }
-      | undefined;
+    const db = await getDb();
+    const user = await db.get<{
+      id: number;
+      name: string;
+      email: string;
+      password_hash: string;
+      role: UserRole;
+      artist_id: number | null;
+      is_active: number;
+    }>(
+      "SELECT id, name, email, password_hash, role, artist_id, is_active FROM users WHERE lower(email) = ?",
+      [email]
+    );
 
     if (!user || !user.is_active) {
       return NextResponse.json(
@@ -54,15 +51,15 @@ export async function POST(req: NextRequest) {
     }
 
     const sessionUser = {
-      id: user.id,
+      id: Number(user.id),
       name: user.name,
       email: user.email,
       role: user.role,
-      artist_id: user.artist_id,
+      artist_id: user.artist_id ? Number(user.artist_id) : null,
     };
 
     const token = await signSessionToken(sessionUser);
-    logAudit(db, sessionUser, "USER_LOGIN", "user", user.id, {
+    await logAudit(db, sessionUser, "USER_LOGIN", "user", user.id, {
       role: user.role,
     });
 

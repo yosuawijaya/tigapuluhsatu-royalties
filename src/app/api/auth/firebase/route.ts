@@ -116,21 +116,18 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const db = getDb();
-    let user = db
-      .prepare(
-        "SELECT id, name, email, role, artist_id, is_active FROM users WHERE lower(email) = ?"
-      )
-      .get(email) as
-      | {
-          id: number;
-          name: string;
-          email: string;
-          role: UserRole;
-          artist_id: number | null;
-          is_active: number;
-        }
-      | undefined;
+    const db = await getDb();
+    let user = await db.get<{
+      id: number;
+      name: string;
+      email: string;
+      role: UserRole;
+      artist_id: number | null;
+      is_active: number;
+    }>(
+      "SELECT id, name, email, role, artist_id, is_active FROM users WHERE lower(email) = ?",
+      [email]
+    );
 
     if (!user) {
       const fbProfile = await fetchFirestoreUserProfile(fbUser.localId, idToken);
@@ -157,21 +154,14 @@ export async function POST(req: NextRequest) {
       const displayName =
         fbProfile.name || fbUser.displayName || email.split("@")[0];
       const randomHash = bcrypt.hashSync(fbUser.localId, 10);
-      const res = db
-        .prepare(
-          `INSERT INTO users (name, email, password_hash, role, artist_id, is_active)
-           VALUES (?, ?, ?, ?, ?, 1)`
-        )
-        .run(
-          displayName,
-          email,
-          randomHash,
-          fbProfile.role,
-          fbProfile.artistId
-        );
+      const res = await db.run(
+        `INSERT INTO users (name, email, password_hash, role, artist_id, is_active)
+         VALUES (?, ?, ?, ?, ?, 1)`,
+        [displayName, email, randomHash, fbProfile.role, fbProfile.artistId]
+      );
 
       user = {
-        id: Number(res.lastInsertRowid),
+        id: res.lastInsertRowid,
         name: displayName,
         email,
         role: fbProfile.role,
@@ -188,15 +178,15 @@ export async function POST(req: NextRequest) {
     }
 
     const sessionUser = {
-      id: user.id,
+      id: Number(user.id),
       name: user.name,
       email: user.email,
       role: user.role,
-      artist_id: user.artist_id,
+      artist_id: user.artist_id ? Number(user.artist_id) : null,
     };
 
     const token = await signSessionToken(sessionUser);
-    logAudit(db, sessionUser, "USER_LOGIN_FIREBASE", "user", user.id, {
+    await logAudit(db, sessionUser, "USER_LOGIN_FIREBASE", "user", user.id, {
       firebase_uid: fbUser.localId,
       role: user.role,
     });

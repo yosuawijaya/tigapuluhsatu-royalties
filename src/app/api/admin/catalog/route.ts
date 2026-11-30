@@ -9,10 +9,10 @@ export async function GET() {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const db = getDb();
+  const db = await getDb();
 
-  const releases = db
-    .prepare(
+  const [releases, tracks, artists] = await Promise.all([
+    db.all<Record<string, unknown>>(
       `SELECT r.*, a.stage_name AS primary_artist_name,
               (SELECT COUNT(*) FROM tracks t WHERE t.release_id = r.id) AS track_count,
               COALESCE((SELECT SUM(rt.streams) FROM royalty_transactions rt WHERE rt.release_id = r.id), 0) AS total_streams,
@@ -20,19 +20,8 @@ export async function GET() {
        FROM releases r
        JOIN artists a ON a.id = r.primary_artist_id
        ORDER BY r.release_date DESC, r.id DESC`
-    )
-    .all() as Array<Record<string, unknown>>;
-
-  const enrichedReleases = releases.map((r) => ({
-    ...r,
-    effective_split: resolveRoyaltySplit(db, {
-      artistId: Number(r.primary_artist_id),
-      releaseId: Number(r.id),
-    }),
-  }));
-
-  const tracks = db
-    .prepare(
+    ),
+    db.all<Record<string, unknown>>(
       `SELECT t.*, r.title AS release_title, r.upc, r.release_date,
               a.stage_name AS primary_artist_name,
               COALESCE((SELECT SUM(rt.streams) FROM royalty_transactions rt WHERE rt.track_id = t.id), 0) AS total_streams,
@@ -41,21 +30,30 @@ export async function GET() {
        JOIN releases r ON r.id = t.release_id
        JOIN artists a ON a.id = t.primary_artist_id
        ORDER BY total_net_idr DESC, t.id DESC`
-    )
-    .all() as Array<Record<string, unknown>>;
+    ),
+    db.all("SELECT id, stage_name, name FROM artists ORDER BY stage_name ASC"),
+  ]);
 
-  const enrichedTracks = tracks.map((t) => ({
-    ...t,
-    effective_split: resolveRoyaltySplit(db, {
-      artistId: Number(t.primary_artist_id),
-      releaseId: Number(t.release_id),
-      trackId: Number(t.id),
-    }),
-  }));
+  const enrichedReleases = await Promise.all(
+    releases.map(async (r) => ({
+      ...r,
+      effective_split: await resolveRoyaltySplit(db, {
+        artistId: Number(r.primary_artist_id),
+        releaseId: Number(r.id),
+      }),
+    }))
+  );
 
-  const artists = db
-    .prepare("SELECT id, stage_name, name FROM artists ORDER BY stage_name ASC")
-    .all();
+  const enrichedTracks = await Promise.all(
+    tracks.map(async (t) => ({
+      ...t,
+      effective_split: await resolveRoyaltySplit(db, {
+        artistId: Number(t.primary_artist_id),
+        releaseId: Number(t.release_id),
+        trackId: Number(t.id),
+      }),
+    }))
+  );
 
   return NextResponse.json({
     releases: enrichedReleases,
@@ -73,7 +71,7 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const action = String(body.action ?? "");
-    const db = getDb();
+    const db = await getDb();
 
     if (action === "create_release") {
       const title = String(body.title ?? "").trim();
@@ -88,15 +86,16 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const res = db
-        .prepare(
-          `INSERT INTO releases (title, upc, release_type, release_date, primary_artist_id, status)
-           VALUES (?, ?, ?, ?, ?, 'published')`
-        )
-        .run(title, upc, releaseType, releaseDate, primaryArtistId);
-      const id = Number(res.lastInsertRowid);
-      logAudit(db, user, "RELEASE_CREATED", "release", id, { title, upc });
-      return NextResponse.json({ id }, { status: 201 });
+      const res = await db.run(
+        `INSERT INTO releases (title, upc, release_type, release_date, primary_artist_id, status)
+         VALUES (?, ?, ?, ?, ?, 'published')`,
+        [title, upc, releaseType, releaseDate, primaryArtistId]
+      );
+      await logAudit(db, user, "RELEASE_CREATED", "release", res.lastInsertRowid, {
+        title,
+        upc,
+      });
+      return NextResponse.json({ id: res.lastInsertRowid }, { status: 201 });
     }
 
     if (action === "create_track") {
@@ -121,23 +120,24 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const res = db
-        .prepare(
-          `INSERT INTO tracks (release_id, title, isrc, primary_artist_id, collaborating_artists, duration_seconds, genre, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'active')`
-        )
-        .run(
+      const res = await db.run(
+        `INSERT INTO tracks (release_id, title, isrc, primary_artist_id, collaborating_artists, duration_seconds, genre, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'active')`,
+        [
           releaseId,
           title,
           isrc,
           primaryArtistId,
           collaboratingArtists,
           durationSeconds,
-          genre
-        );
-      const id = Number(res.lastInsertRowid);
-      logAudit(db, user, "TRACK_CREATED", "track", id, { title, isrc });
-      return NextResponse.json({ id }, { status: 201 });
+          genre,
+        ]
+      );
+      await logAudit(db, user, "TRACK_CREATED", "track", res.lastInsertRowid, {
+        title,
+        isrc,
+      });
+      return NextResponse.json({ id: res.lastInsertRowid }, { status: 201 });
     }
 
     if (action === "set_split") {
@@ -161,24 +161,23 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      db.exec("BEGIN IMMEDIATE;");
-      try {
+      await db.transaction(async (tx) => {
         if (scopeType === "track" && trackId) {
-          db.prepare(
-            "UPDATE royalty_splits SET status = 'archived' WHERE scope_type = 'track' AND track_id = ? AND status = 'active'"
-          ).run(trackId);
+          await tx.run(
+            "UPDATE royalty_splits SET status = 'archived' WHERE scope_type = 'track' AND track_id = ? AND status = 'active'",
+            [trackId]
+          );
         } else if (scopeType === "release" && releaseId) {
-          db.prepare(
-            "UPDATE royalty_splits SET status = 'archived' WHERE scope_type = 'release' AND release_id = ? AND status = 'active'"
-          ).run(releaseId);
+          await tx.run(
+            "UPDATE royalty_splits SET status = 'archived' WHERE scope_type = 'release' AND release_id = ? AND status = 'active'",
+            [releaseId]
+          );
         }
 
-        const res = db
-          .prepare(
-            `INSERT INTO royalty_splits (scope_type, artist_id, release_id, track_id, artist_percentage, label_percentage, effective_date, status, created_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)`
-          )
-          .run(
+        const res = await tx.run(
+          `INSERT INTO royalty_splits (scope_type, artist_id, release_id, track_id, artist_percentage, label_percentage, effective_date, status, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+          [
             scopeType,
             artistId,
             releaseId,
@@ -186,22 +185,27 @@ export async function POST(req: NextRequest) {
             artistPct,
             labelPct,
             effectiveDate,
-            user.id
-          );
+            user.id,
+          ]
+        );
 
-        logAudit(db, user, "CATALOG_SPLIT_UPDATED", "royalty_split", Number(res.lastInsertRowid), {
-          scope_type: scopeType,
-          release_id: releaseId,
-          track_id: trackId,
-          artist_percentage: artistPct,
-          label_percentage: labelPct,
-        });
-        db.exec("COMMIT;");
-        return NextResponse.json({ ok: true });
-      } catch (e) {
-        db.exec("ROLLBACK;");
-        throw e;
-      }
+        await logAudit(
+          tx,
+          user,
+          "CATALOG_SPLIT_UPDATED",
+          "royalty_split",
+          res.lastInsertRowid,
+          {
+            scope_type: scopeType,
+            release_id: releaseId,
+            track_id: trackId,
+            artist_percentage: artistPct,
+            label_percentage: labelPct,
+          }
+        );
+      });
+
+      return NextResponse.json({ ok: true });
     }
 
     return NextResponse.json({ error: "Unsupported action" }, { status: 400 });

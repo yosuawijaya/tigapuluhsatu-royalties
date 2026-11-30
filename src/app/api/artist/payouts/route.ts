@@ -10,17 +10,18 @@ export async function GET() {
   }
 
   const artistId = user.artist_id;
-  const db = getDb();
+  const db = await getDb();
 
-  const balance = getArtistBalance(db, artistId);
-  const payouts = db
-    .prepare(
+  const [balance, payouts] = await Promise.all([
+    getArtistBalance(db, artistId),
+    db.all(
       `SELECT id, amount_idr, status, payment_method, payment_reference, payment_date, notes, created_at
        FROM payouts
        WHERE artist_id = ?
-       ORDER BY id DESC`
-    )
-    .all(artistId);
+       ORDER BY id DESC`,
+      [artistId]
+    ),
+  ]);
 
   return NextResponse.json({ balance, payouts });
 }

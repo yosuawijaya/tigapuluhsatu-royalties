@@ -14,38 +14,32 @@ export async function GET() {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const db = getDb();
-  const settingRows = db
-    .prepare("SELECT key, value_json, updated_at FROM app_settings")
-    .all() as { key: string; value_json: string; updated_at: string }[];
-
-  const settings: Record<string, unknown> = {};
-  for (const r of settingRows) {
-    settings[r.key] = JSON.parse(r.value_json);
-  }
-
-  const distributors = db
-    .prepare("SELECT * FROM distributors ORDER BY name ASC")
-    .all();
-
+  const db = await getDb();
   const isSuperAdmin = canPerformSuperAdminAction(user);
-  const users = isSuperAdmin
-    ? db
-        .prepare(
+
+  const [settingRows, distributors, users, auditLogs] = await Promise.all([
+    db.all<{ key: string; value_json: string; updated_at: string }>(
+      "SELECT key, value_json, updated_at FROM app_settings"
+    ),
+    db.all("SELECT * FROM distributors ORDER BY name ASC"),
+    isSuperAdmin
+      ? db.all(
           `SELECT u.id, u.name, u.email, u.role, u.artist_id, u.is_active, u.created_at,
                   a.stage_name AS artist_stage_name
            FROM users u
            LEFT JOIN artists a ON a.id = u.artist_id
            ORDER BY u.id ASC`
         )
-        .all()
-    : [];
+      : Promise.resolve([]),
+    isSuperAdmin
+      ? db.all("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100")
+      : Promise.resolve([]),
+  ]);
 
-  const auditLogs = isSuperAdmin
-    ? db
-        .prepare("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100")
-        .all()
-    : [];
+  const settings: Record<string, unknown> = {};
+  for (const r of settingRows) {
+    settings[r.key] = JSON.parse(r.value_json);
+  }
 
   return NextResponse.json({
     settings,
@@ -65,7 +59,7 @@ export async function PATCH(req: NextRequest) {
   try {
     const body = await req.json();
     const action = String(body.action ?? "");
-    const db = getDb();
+    const db = await getDb();
 
     if (action === "update_setting") {
       const key = String(body.key ?? "");
@@ -79,31 +73,40 @@ export async function PATCH(req: NextRequest) {
       ) {
         return NextResponse.json({ error: "Invalid setting key" }, { status: 400 });
       }
-      db.prepare(
+      await db.run(
         `INSERT INTO app_settings (key, value_json, updated_by, updated_at)
          VALUES (?, ?, ?, datetime('now'))
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_by = excluded.updated_by, updated_at = datetime('now')`
-      ).run(key, JSON.stringify(body.value ?? {}), user.id);
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_by = excluded.updated_by, updated_at = datetime('now')`,
+        [key, JSON.stringify(body.value ?? {}), user.id]
+      );
 
-      logAudit(db, user, "SETTING_UPDATED", "app_setting", key, {});
+      await logAudit(db, user, "SETTING_UPDATED", "app_setting", key, {});
       return NextResponse.json({ ok: true });
     }
 
     if (action === "create_distributor") {
       const name = String(body.name ?? "").trim();
-      const code = String(body.code ?? name.toLowerCase().replace(/[^a-z0-9]/g, "")).trim();
+      const code = String(
+        body.code ?? name.toLowerCase().replace(/[^a-z0-9]/g, "")
+      ).trim();
       const defaultCurrency = String(body.default_currency ?? "IDR").toUpperCase();
       const columnMapping = body.column_mapping ?? {};
       if (!name || !code) {
         return NextResponse.json({ error: "Name and code required" }, { status: 400 });
       }
-      const res = db
-        .prepare(
-          `INSERT INTO distributors (name, code, default_currency, column_mapping_json, is_active)
-           VALUES (?, ?, ?, ?, 1)`
-        )
-        .run(name, code, defaultCurrency, JSON.stringify(columnMapping));
-      logAudit(db, user, "DISTRIBUTOR_CREATED", "distributor", Number(res.lastInsertRowid), { name });
+      const res = await db.run(
+        `INSERT INTO distributors (name, code, default_currency, column_mapping_json, is_active)
+         VALUES (?, ?, ?, ?, 1)`,
+        [name, code, defaultCurrency, JSON.stringify(columnMapping)]
+      );
+      await logAudit(
+        db,
+        user,
+        "DISTRIBUTOR_CREATED",
+        "distributor",
+        res.lastInsertRowid,
+        { name }
+      );
       return NextResponse.json({ ok: true });
     }
 
@@ -132,66 +135,59 @@ export async function PATCH(req: NextRequest) {
       }
 
       const hash = bcrypt.hashSync(password, 10);
-      db.exec("BEGIN IMMEDIATE;");
-      try {
+      const created = await db.transaction(async (tx) => {
         let linkedArtistId: number | null = null;
         if (role === "artist") {
-          const existingArtist = db
-            .prepare("SELECT id FROM artists WHERE lower(email) = ?")
-            .get(email) as { id: number } | undefined;
+          const existingArtist = await tx.get<{ id: number }>(
+            "SELECT id FROM artists WHERE lower(email) = ?",
+            [email]
+          );
 
           if (existingArtist) {
-            linkedArtistId = existingArtist.id;
+            linkedArtistId = Number(existingArtist.id);
           } else {
-            const artistRes = db
-              .prepare(
-                `INSERT INTO artists (name, stage_name, email, status, bio, country)
-                 VALUES (?, ?, ?, 'active', '', 'Indonesia')`
-              )
-              .run(name, stageName, email);
-            linkedArtistId = Number(artistRes.lastInsertRowid);
+            const artistRes = await tx.run(
+              `INSERT INTO artists (name, stage_name, email, status, bio, country)
+               VALUES (?, ?, ?, 'active', '', 'Indonesia')`,
+              [name, stageName, email]
+            );
+            linkedArtistId = artistRes.lastInsertRowid;
 
-            db.prepare(
+            await tx.run(
               `INSERT INTO artist_profiles (artist_id, legal_name, bank_account_holder)
-               VALUES (?, ?, ?)`
-            ).run(linkedArtistId, name, name);
+               VALUES (?, ?, ?)`,
+              [linkedArtistId, name, name]
+            );
 
-            const agrRes = db
-              .prepare(
-                `INSERT INTO artist_agreements (artist_id, title, artist_percentage, label_percentage, effective_date, status, notes, created_by)
-                 VALUES (?, 'TIGAPULUHSATU Standard Split 90/10', 90, 10, date('now'), 'active', 'Standard 90% artist / 10% label', ?)`
-              )
-              .run(linkedArtistId, user.id);
+            const agrRes = await tx.run(
+              `INSERT INTO artist_agreements (artist_id, title, artist_percentage, label_percentage, effective_date, status, notes, created_by)
+               VALUES (?, 'TIGAPULUHSATU Standard Split 90/10', 90, 10, date('now'), 'active', 'Standard 90% artist / 10% label', ?)`,
+              [linkedArtistId, user.id]
+            );
 
-            db.prepare(
+            await tx.run(
               `INSERT INTO royalty_splits (scope_type, artist_id, artist_percentage, label_percentage, effective_date, status, agreement_id, created_by)
-               VALUES ('artist', ?, 90, 10, date('now'), 'active', ?, ?)`
-            ).run(linkedArtistId, Number(agrRes.lastInsertRowid), user.id);
+               VALUES ('artist', ?, 90, 10, date('now'), 'active', ?, ?)`,
+              [linkedArtistId, agrRes.lastInsertRowid, user.id]
+            );
           }
         }
 
-        const res = db
-          .prepare(
-            `INSERT INTO users (name, email, password_hash, role, artist_id, is_active)
-             VALUES (?, ?, ?, ?, ?, 1)`
-          )
-          .run(role === "artist" ? stageName : name, email, hash, role, linkedArtistId);
+        const res = await tx.run(
+          `INSERT INTO users (name, email, password_hash, role, artist_id, is_active)
+           VALUES (?, ?, ?, ?, ?, 1)`,
+          [role === "artist" ? stageName : name, email, hash, role, linkedArtistId]
+        );
 
-        const newUserId = Number(res.lastInsertRowid);
-        logAudit(db, user, "USER_CREATED", "user", newUserId, {
+        await logAudit(tx, user, "USER_CREATED", "user", res.lastInsertRowid, {
           email,
           role,
           artist_id: linkedArtistId,
         });
-        db.exec("COMMIT;");
-        return NextResponse.json(
-          { ok: true, id: newUserId, artist_id: linkedArtistId },
-          { status: 201 }
-        );
-      } catch (innerErr) {
-        db.exec("ROLLBACK;");
-        throw innerErr;
-      }
+        return { id: res.lastInsertRowid, artist_id: linkedArtistId };
+      });
+
+      return NextResponse.json({ ok: true, ...created }, { status: 201 });
     }
 
     if (action === "delete_user") {
@@ -208,8 +204,8 @@ export async function PATCH(req: NextRequest) {
           { status: 400 }
         );
       }
-      db.prepare("DELETE FROM users WHERE id = ?").run(targetId);
-      logAudit(db, user, "USER_DELETED", "user", targetId, {});
+      await db.run("DELETE FROM users WHERE id = ?", [targetId]);
+      await logAudit(db, user, "USER_DELETED", "user", targetId, {});
       return NextResponse.json({ ok: true });
     }
 

@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { DbClient } from "./db";
 import {
   calculateSplitAmounts,
   convertToIdr,
@@ -101,21 +101,12 @@ export function normalizePeriod(raw: string): string {
   const s = raw.trim();
   if (!s) return "";
   if (PERIOD_REGEX.test(s)) return s;
-  // DD/MM/YYYY or DD-MM-YYYY (e.g. 01/09/2026 -> 2026-09)
   const dmy = s.match(/^(\d{2})[/-](\d{2})[/-](\d{4})$/);
-  if (dmy) {
-    return `${dmy[3]}-${dmy[2]}`;
-  }
-  // YYYY-MM-DD or YYYY/MM/DD
+  if (dmy) return `${dmy[3]}-${dmy[2]}`;
   const ymd = s.match(/^(\d{4})[/-](\d{2})[/-](\d{2})$/);
-  if (ymd) {
-    return `${ymd[1]}-${ymd[2]}`;
-  }
-  // MM/YYYY
+  if (ymd) return `${ymd[1]}-${ymd[2]}`;
   const my = s.match(/^(\d{2})[/-](\d{4})$/);
-  if (my) {
-    return `${my[2]}-${my[1]}`;
-  }
+  if (my) return `${my[2]}-${my[1]}`;
   return s;
 }
 
@@ -137,7 +128,6 @@ export function parseNumeric(v: unknown): number {
 
   if (cleaned.includes(",") && !cleaned.includes(".")) {
     const parts = cleaned.split(",");
-    // Single comma with leading 0 (e.g. 0,000396231737) or non-3-digit fractional part is a decimal comma.
     if (
       parts.length === 2 &&
       (parts[0] === "0" || parts[0] === "-0" || parts[1].length !== 3)
@@ -267,8 +257,8 @@ function extractExtraField(
   return "";
 }
 
-export function validateAndPreviewRows(
-  db: DatabaseSync,
+export async function validateAndPreviewRows(
+  db: DbClient,
   rawRows: Record<string, unknown>[],
   mapping: ColumnMapping,
   options: {
@@ -276,35 +266,33 @@ export function validateAndPreviewRows(
     exchangeRate?: number;
     autoCreateCatalog?: boolean;
   } = {}
-): PreviewValidationSummary {
+): Promise<PreviewValidationSummary> {
   const autoCreateCatalog = Boolean(options.autoCreateCatalog);
 
-  const artists = db
-    .prepare("SELECT id, name, stage_name FROM artists")
-    .all() as { id: number; name: string; stage_name: string }[];
+  const artists = await db.all<{ id: number; name: string; stage_name: string }>(
+    "SELECT id, name, stage_name FROM artists"
+  );
 
-  const tracks = db
-    .prepare("SELECT id, release_id, title, isrc, primary_artist_id FROM tracks")
-    .all() as {
+  const tracks = await db.all<{
     id: number;
     release_id: number;
     title: string;
     isrc: string;
     primary_artist_id: number;
-  }[];
+  }>("SELECT id, release_id, title, isrc, primary_artist_id FROM tracks");
 
   const existingHashes = new Set<string>(
     (
-      db.prepare("SELECT row_hash FROM royalty_transactions").all() as {
-        row_hash: string;
-      }[]
+      await db.all<{ row_hash: string }>(
+        "SELECT row_hash FROM royalty_transactions"
+      )
     ).map((r) => r.row_hash)
   );
 
   const artistByName = new Map<string, number>();
   for (const a of artists) {
-    artistByName.set(a.name.trim().toLowerCase(), a.id);
-    artistByName.set(a.stage_name.trim().toLowerCase(), a.id);
+    artistByName.set(a.name.trim().toLowerCase(), Number(a.id));
+    artistByName.set(a.stage_name.trim().toLowerCase(), Number(a.id));
   }
 
   const trackByIsrc = new Map<string, (typeof tracks)[0]>();
@@ -324,7 +312,8 @@ export function validateAndPreviewRows(
   let totalArtistIdr = 0;
   let totalLabelIdr = 0;
 
-  rawRows.forEach((raw, index) => {
+  for (let index = 0; index < rawRows.length; index++) {
+    const raw = rawRows[index];
     const errors: string[] = [];
 
     const rawPeriod =
@@ -349,21 +338,21 @@ export function validateAndPreviewRows(
     const territory = normalizeStr(raw[mapping.territory]) || "ID";
 
     if (!reporting_period || !PERIOD_REGEX.test(reporting_period)) {
-      errors.push("Invalid or missing reporting period (expected YYYY-MM or DD/MM/YYYY)");
+      errors.push(
+        "Invalid or missing reporting period (expected YYYY-MM or DD/MM/YYYY)"
+      );
     }
-    if (!platform) {
-      errors.push("Missing platform / DSP name");
-    }
-    if (!artist_name) {
-      errors.push("Missing artist name");
-    }
-    if (!track_title) {
-      errors.push("Missing track title");
-    }
+    if (!platform) errors.push("Missing platform / DSP name");
+    if (!artist_name) errors.push("Missing artist name");
+    if (!track_title) errors.push("Missing track title");
     if (!isrc || !ISRC_REGEX.test(isrc)) {
       errors.push("Invalid or missing ISRC format (expected 12 chars e.g. FRX452631365)");
     }
-    if (!Number.isFinite(streamsNum) || streamsNum < 0 || !Number.isInteger(streamsNum)) {
+    if (
+      !Number.isFinite(streamsNum) ||
+      streamsNum < 0 ||
+      !Number.isInteger(streamsNum)
+    ) {
       errors.push("Streams must be a non-negative integer");
     }
     if (!Number.isFinite(netNum) || netNum < 0) {
@@ -385,9 +374,8 @@ export function validateAndPreviewRows(
     } else if (
       matchedTrack &&
       matchedArtistId &&
-      matchedTrack.primary_artist_id !== matchedArtistId
+      Number(matchedTrack.primary_artist_id) !== matchedArtistId
     ) {
-      // Verify ISRC and track title do not resolve to conflicting catalog rows.
       if (trackByIsrc.has(isrc) && trackByIsrc.get(isrc)!.id !== matchedTrack.id) {
         errors.push("ISRC and track title point to different catalog tracks");
       }
@@ -442,19 +430,18 @@ export function validateAndPreviewRows(
       converted_idr_net = convertToIdr(safeNet, currency, fxRate);
       converted_idr_gross = convertToIdr(safeGross, currency, fxRate);
 
-      const split =
-        matchedArtistId
-          ? resolveRoyaltySplit(db, {
-              artistId: matchedArtistId,
-              releaseId: matchedTrack?.release_id ?? null,
-              trackId: matchedTrack?.id ?? null,
-            })
-          : {
-              splitId: null,
-              scope: "artist" as const,
-              artistPercentage: 90,
-              labelPercentage: 10,
-            };
+      const split = matchedArtistId
+        ? await resolveRoyaltySplit(db, {
+            artistId: matchedArtistId,
+            releaseId: matchedTrack ? Number(matchedTrack.release_id) : null,
+            trackId: matchedTrack ? Number(matchedTrack.id) : null,
+          })
+        : {
+            splitId: null,
+            scope: "artist" as const,
+            artistPercentage: 90,
+            labelPercentage: 10,
+          };
 
       const calc = calculateSplitAmounts(
         converted_idr_net,
@@ -492,8 +479,8 @@ export function validateAndPreviewRows(
       currency,
       territory,
       matched_artist_id: matchedArtistId,
-      matched_track_id: matchedTrack?.id ?? null,
-      matched_release_id: matchedTrack?.release_id ?? null,
+      matched_track_id: matchedTrack ? Number(matchedTrack.id) : null,
+      matched_release_id: matchedTrack ? Number(matchedTrack.release_id) : null,
       will_auto_create: willAutoCreate,
       converted_idr_gross,
       converted_idr_net,
@@ -505,7 +492,7 @@ export function validateAndPreviewRows(
       validation_errors: errors,
       row_hash: rowHash,
     });
-  });
+  }
 
   const batchStatus =
     validRows === 0
@@ -527,8 +514,8 @@ export function validateAndPreviewRows(
   };
 }
 
-export function commitImportBatch(
-  db: DatabaseSync,
+export async function commitImportBatch(
+  db: DbClient,
   params: {
     filename: string;
     distributorId: number;
@@ -539,7 +526,7 @@ export function commitImportBatch(
     summary: PreviewValidationSummary;
     autoCreateCatalog?: boolean;
   }
-): { batchId: number; importedCount: number; skippedCount: number } {
+): Promise<{ batchId: number; importedCount: number; skippedCount: number }> {
   const { summary } = params;
   const autoCreateCatalog = Boolean(params.autoCreateCatalog);
 
@@ -547,17 +534,14 @@ export function commitImportBatch(
     throw new Error("No valid rows available to import");
   }
 
-  db.exec("BEGIN IMMEDIATE;");
-  try {
-    const batchRes = db
-      .prepare(
-        `INSERT INTO import_batches (
-           filename, distributor_id, reporting_period, source_currency, exchange_rate,
-           status, total_rows, valid_rows, error_rows, duplicate_rows, total_idr,
-           uploaded_by, imported_at
-         ) VALUES (?, ?, ?, ?, ?, 'Imported', ?, ?, ?, ?, ?, ?, datetime('now'))`
-      )
-      .run(
+  return db.transaction(async (tx) => {
+    const batchRes = await tx.run(
+      `INSERT INTO import_batches (
+         filename, distributor_id, reporting_period, source_currency, exchange_rate,
+         status, total_rows, valid_rows, error_rows, duplicate_rows, total_idr,
+         uploaded_by, imported_at
+       ) VALUES (?, ?, ?, ?, ?, 'Imported', ?, ?, ?, ?, ?, ?, datetime('now'))`,
+      [
         params.filename,
         params.distributorId,
         params.reportingPeriod,
@@ -568,36 +552,11 @@ export function commitImportBatch(
         summary.errorRows,
         summary.duplicateRows,
         summary.totalNetIdr,
-        params.uploadedBy
-      );
-
-    const batchId = Number(batchRes.lastInsertRowid);
-
-    const insertImportRow = db.prepare(
-      `INSERT INTO import_rows (
-         batch_id, row_number, raw_data_json, reporting_period, platform, artist_name,
-         track_title, isrc, streams, gross_royalty, net_royalty, currency, territory,
-         matched_artist_id, matched_track_id, matched_release_id,
-         validation_status, validation_errors_json, row_hash
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        params.uploadedBy,
+      ]
     );
 
-    const insertTx = db.prepare(
-      `INSERT INTO royalty_transactions (
-         batch_id, import_row_id, artist_id, track_id, release_id, platform, territory,
-         reporting_period, transaction_date, streams, original_currency, original_gross,
-         original_net, exchange_rate, conversion_date, converted_idr_gross,
-         converted_idr_net, row_hash
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, date('now'), ?, ?, ?)`
-    );
-
-    const insertAlloc = db.prepare(
-      `INSERT INTO royalty_allocations (
-         transaction_id, artist_id, track_id, release_id, split_id, split_scope,
-         artist_percentage, label_percentage, artist_earnings_idr, label_earnings_idr
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-
+    const batchId = batchRes.lastInsertRowid;
     const createdArtists = new Map<string, number>();
     const createdReleases = new Map<string, number>();
     const createdTracks = new Map<string, { id: number; release_id: number }>();
@@ -616,40 +575,39 @@ export function commitImportBatch(
           if (createdArtists.has(key)) {
             artistId = createdArtists.get(key)!;
           } else {
-            const existing = db
-              .prepare(
-                "SELECT id FROM artists WHERE lower(name) = ? OR lower(stage_name) = ?"
-              )
-              .get(key, key) as { id: number } | undefined;
+            const existing = await tx.get<{ id: number }>(
+              "SELECT id FROM artists WHERE lower(name) = ? OR lower(stage_name) = ?",
+              [key, key]
+            );
             if (existing) {
-              artistId = existing.id;
+              artistId = Number(existing.id);
             } else {
               const slug = key.replace(/[^a-z0-9]+/g, ".") || "artist";
               const email = `${slug}.${Date.now().toString().slice(-4)}@tigapuluhsatu.id`;
-              const aRes = db
-                .prepare(
-                  `INSERT INTO artists (name, stage_name, email, status, bio, country)
-                   VALUES (?, ?, ?, 'active', '', 'Indonesia')`
-                )
-                .run(row.artist_name, row.artist_name, email);
-              artistId = Number(aRes.lastInsertRowid);
+              const aRes = await tx.run(
+                `INSERT INTO artists (name, stage_name, email, status, bio, country)
+                 VALUES (?, ?, ?, 'active', '', 'Indonesia')`,
+                [row.artist_name, row.artist_name, email]
+              );
+              artistId = aRes.lastInsertRowid;
 
-              db.prepare(
+              await tx.run(
                 `INSERT INTO artist_profiles (artist_id, legal_name, bank_account_holder)
-                 VALUES (?, ?, ?)`
-              ).run(artistId, row.artist_name, row.artist_name);
+                 VALUES (?, ?, ?)`,
+                [artistId, row.artist_name, row.artist_name]
+              );
 
-              const agrRes = db
-                .prepare(
-                  `INSERT INTO artist_agreements (artist_id, title, artist_percentage, label_percentage, effective_date, status, notes, created_by)
-                   VALUES (?, 'TIGAPULUHSATU Standard Split 90/10', 90, 10, date('now'), 'active', 'Auto-created via CSV import', ?)`
-                )
-                .run(artistId, params.uploadedBy);
+              const agrRes = await tx.run(
+                `INSERT INTO artist_agreements (artist_id, title, artist_percentage, label_percentage, effective_date, status, notes, created_by)
+                 VALUES (?, 'TIGAPULUHSATU Standard Split 90/10', 90, 10, date('now'), 'active', 'Auto-created via CSV import', ?)`,
+                [artistId, params.uploadedBy]
+              );
 
-              db.prepare(
+              await tx.run(
                 `INSERT INTO royalty_splits (scope_type, artist_id, artist_percentage, label_percentage, effective_date, status, agreement_id, created_by)
-                 VALUES ('artist', ?, 90, 10, date('now'), 'active', ?, ?)`
-              ).run(artistId, Number(agrRes.lastInsertRowid), params.uploadedBy);
+                 VALUES ('artist', ?, 90, 10, date('now'), 'active', ?, ?)`,
+                [artistId, agrRes.lastInsertRowid, params.uploadedBy]
+              );
             }
             createdArtists.set(key, artistId);
           }
@@ -662,73 +620,81 @@ export function commitImportBatch(
             trackId = cached.id;
             releaseId = cached.release_id;
           } else {
-            const existingTrack = db
-              .prepare("SELECT id, release_id FROM tracks WHERE upper(isrc) = ?")
-              .get(isrcKey) as { id: number; release_id: number } | undefined;
+            const existingTrack = await tx.get<{ id: number; release_id: number }>(
+              "SELECT id, release_id FROM tracks WHERE upper(isrc) = ?",
+              [isrcKey]
+            );
 
             if (existingTrack) {
-              trackId = existingTrack.id;
-              releaseId = existingTrack.release_id;
+              trackId = Number(existingTrack.id);
+              releaseId = Number(existingTrack.release_id);
             } else {
               const relUpc = row.upc || `AUTO-${isrcKey}`;
               if (createdReleases.has(relUpc)) {
                 releaseId = createdReleases.get(relUpc)!;
               } else {
-                const existingRel = db
-                  .prepare("SELECT id FROM releases WHERE upc = ?")
-                  .get(relUpc) as { id: number } | undefined;
+                const existingRel = await tx.get<{ id: number }>(
+                  "SELECT id FROM releases WHERE upc = ?",
+                  [relUpc]
+                );
                 if (existingRel) {
-                  releaseId = existingRel.id;
+                  releaseId = Number(existingRel.id);
                 } else {
-                  const rRes = db
-                    .prepare(
-                      `INSERT INTO releases (title, upc, release_type, release_date, primary_artist_id, status)
-                       VALUES (?, ?, 'Single', ?, ?, 'published')`
-                    )
-                    .run(
+                  const rRes = await tx.run(
+                    `INSERT INTO releases (title, upc, release_type, release_date, primary_artist_id, status)
+                     VALUES (?, ?, 'Single', ?, ?, 'published')`,
+                    [
                       row.release_title || row.track_title,
                       relUpc,
                       `${row.reporting_period}-01`,
-                      artistId
-                    );
-                  releaseId = Number(rRes.lastInsertRowid);
+                      artistId,
+                    ]
+                  );
+                  releaseId = rRes.lastInsertRowid;
                 }
                 createdReleases.set(relUpc, releaseId);
               }
 
-              const tRes = db
-                .prepare(
-                  `INSERT INTO tracks (release_id, title, isrc, primary_artist_id, collaborating_artists, duration_seconds, genre, status)
-                   VALUES (?, ?, ?, ?, '', 180, 'Music Release', 'active')`
-                )
-                .run(releaseId, row.track_title, isrcKey, artistId);
-              trackId = Number(tRes.lastInsertRowid);
+              const tRes = await tx.run(
+                `INSERT INTO tracks (release_id, title, isrc, primary_artist_id, collaborating_artists, duration_seconds, genre, status)
+                 VALUES (?, ?, ?, ?, '', 180, 'Music Release', 'active')`,
+                [releaseId, row.track_title, isrcKey, artistId]
+              );
+              trackId = tRes.lastInsertRowid;
             }
             createdTracks.set(isrcKey, { id: trackId, release_id: releaseId! });
           }
         }
       }
 
-      const rowRes = insertImportRow.run(
-        batchId,
-        row.rowNumber,
-        JSON.stringify(row.rawData),
-        row.reporting_period,
-        row.platform,
-        row.artist_name,
-        row.track_title,
-        row.isrc,
-        row.streams,
-        row.gross_royalty,
-        row.net_royalty,
-        row.currency,
-        row.territory,
-        artistId,
-        trackId,
-        releaseId,
-        row.validation_status,
-        JSON.stringify(row.validation_errors),
-        row.row_hash
+      const rowRes = await tx.run(
+        `INSERT INTO import_rows (
+           batch_id, row_number, raw_data_json, reporting_period, platform, artist_name,
+           track_title, isrc, streams, gross_royalty, net_royalty, currency, territory,
+           matched_artist_id, matched_track_id, matched_release_id,
+           validation_status, validation_errors_json, row_hash
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          batchId,
+          row.rowNumber,
+          JSON.stringify(row.rawData),
+          row.reporting_period,
+          row.platform,
+          row.artist_name,
+          row.track_title,
+          row.isrc,
+          row.streams,
+          row.gross_royalty,
+          row.net_royalty,
+          row.currency,
+          row.territory,
+          artistId,
+          trackId,
+          releaseId,
+          row.validation_status,
+          JSON.stringify(row.validation_errors),
+          row.row_hash,
+        ]
       );
 
       if (
@@ -745,7 +711,7 @@ export function commitImportBatch(
       const convertedNet = convertToIdr(row.net_royalty, row.currency, fxRate);
       const convertedGross = convertToIdr(row.gross_royalty, row.currency, fxRate);
 
-      const split = resolveRoyaltySplit(db, {
+      const split = await resolveRoyaltySplit(tx, {
         artistId,
         releaseId,
         trackId,
@@ -757,46 +723,56 @@ export function commitImportBatch(
         split.labelPercentage
       );
 
-      const txRes = insertTx.run(
-        batchId,
-        Number(rowRes.lastInsertRowid),
-        artistId,
-        trackId,
-        releaseId,
-        row.platform,
-        row.territory,
-        row.reporting_period,
-        `${row.reporting_period}-15`,
-        row.streams,
-        row.currency,
-        row.gross_royalty,
-        row.net_royalty,
-        fxRate,
-        convertedGross,
-        convertedNet,
-        row.row_hash
+      const txRes = await tx.run(
+        `INSERT INTO royalty_transactions (
+           batch_id, import_row_id, artist_id, track_id, release_id, platform, territory,
+           reporting_period, transaction_date, streams, original_currency, original_gross,
+           original_net, exchange_rate, conversion_date, converted_idr_gross,
+           converted_idr_net, row_hash
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, date('now'), ?, ?, ?)`,
+        [
+          batchId,
+          rowRes.lastInsertRowid,
+          artistId,
+          trackId,
+          releaseId,
+          row.platform,
+          row.territory,
+          row.reporting_period,
+          `${row.reporting_period}-15`,
+          row.streams,
+          row.currency,
+          row.gross_royalty,
+          row.net_royalty,
+          fxRate,
+          convertedGross,
+          convertedNet,
+          row.row_hash,
+        ]
       );
 
-      insertAlloc.run(
-        Number(txRes.lastInsertRowid),
-        artistId,
-        trackId,
-        releaseId,
-        split.splitId,
-        split.scope,
-        split.artistPercentage,
-        split.labelPercentage,
-        artistEarningsIdr,
-        labelEarningsIdr
+      await tx.run(
+        `INSERT INTO royalty_allocations (
+           transaction_id, artist_id, track_id, release_id, split_id, split_scope,
+           artist_percentage, label_percentage, artist_earnings_idr, label_earnings_idr
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          txRes.lastInsertRowid,
+          artistId,
+          trackId,
+          releaseId,
+          split.splitId,
+          split.scope,
+          split.artistPercentage,
+          split.labelPercentage,
+          artistEarningsIdr,
+          labelEarningsIdr,
+        ]
       );
 
       importedCount += 1;
     }
 
-    db.exec("COMMIT;");
     return { batchId, importedCount, skippedCount };
-  } catch (err) {
-    db.exec("ROLLBACK;");
-    throw err;
-  }
+  });
 }

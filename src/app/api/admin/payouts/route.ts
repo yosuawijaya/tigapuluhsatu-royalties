@@ -9,41 +9,37 @@ export async function GET() {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const db = getDb();
+  const db = await getDb();
 
-  const artists = db
-    .prepare(
+  const [artists, payouts, payoutTransactions] = await Promise.all([
+    db.all<Record<string, unknown>>(
       `SELECT a.id, a.stage_name, a.name, ap.bank_name, ap.bank_account_number, ap.bank_account_holder
        FROM artists a
        LEFT JOIN artist_profiles ap ON ap.artist_id = a.id
        ORDER BY a.stage_name ASC`
-    )
-    .all() as Array<Record<string, unknown>>;
-
-  const artistBalances = artists.map((a) => ({
-    ...a,
-    balance: getArtistBalance(db, Number(a.id)),
-  }));
-
-  const payouts = db
-    .prepare(
+    ),
+    db.all(
       `SELECT p.*, a.stage_name AS artist_name, a.name AS artist_legal_name
        FROM payouts p
        JOIN artists a ON a.id = p.artist_id
        ORDER BY p.id DESC`
-    )
-    .all();
-
-  const payoutTransactions = db
-    .prepare(
+    ),
+    db.all(
       `SELECT pt.*, a.stage_name AS artist_name, u.name AS actor_name
        FROM payout_transactions pt
        JOIN artists a ON a.id = pt.artist_id
        LEFT JOIN users u ON u.id = pt.actor_id
        ORDER BY pt.id DESC
        LIMIT 50`
-    )
-    .all();
+    ),
+  ]);
+
+  const artistBalances = await Promise.all(
+    artists.map(async (a) => ({
+      ...a,
+      balance: await getArtistBalance(db, Number(a.id)),
+    }))
+  );
 
   return NextResponse.json({
     artistBalances,
@@ -84,8 +80,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Invalid initial status" }, { status: 400 });
     }
 
-    const db = getDb();
-    const balance = getArtistBalance(db, artistId);
+    const db = await getDb();
+    const balance = await getArtistBalance(db, artistId);
     if (amountIdr > balance.availableBalanceIdr) {
       return NextResponse.json(
         {
@@ -95,14 +91,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    db.exec("BEGIN IMMEDIATE;");
-    try {
-      const res = db
-        .prepare(
-          `INSERT INTO payouts (artist_id, amount_idr, status, payment_method, payment_reference, payment_date, notes, created_by, updated_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
+    const payoutId = await db.transaction(async (tx) => {
+      const res = await tx.run(
+        `INSERT INTO payouts (artist_id, amount_idr, status, payment_method, payment_reference, payment_date, notes, created_by, updated_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
           artistId,
           amountIdr,
           initialStatus,
@@ -111,36 +104,36 @@ export async function POST(req: NextRequest) {
           paymentDate,
           notes,
           user.id,
-          user.id
-        );
-
-      const payoutId = Number(res.lastInsertRowid);
-      db.prepare(
-        `INSERT INTO payout_transactions (payout_id, artist_id, event_type, previous_status, new_status, amount_idr, payment_reference, notes, actor_id)
-         VALUES (?, ?, 'CREATED', '', ?, ?, ?, ?, ?)`
-      ).run(
-        payoutId,
-        artistId,
-        initialStatus,
-        amountIdr,
-        paymentReference,
-        notes || "Payout created",
-        user.id
+          user.id,
+        ]
       );
 
-      logAudit(db, user, "PAYOUT_CREATED", "payout", payoutId, {
+      const id = res.lastInsertRowid;
+      await tx.run(
+        `INSERT INTO payout_transactions (payout_id, artist_id, event_type, previous_status, new_status, amount_idr, payment_reference, notes, actor_id)
+         VALUES (?, ?, 'CREATED', '', ?, ?, ?, ?, ?)`,
+        [
+          id,
+          artistId,
+          initialStatus,
+          amountIdr,
+          paymentReference,
+          notes || "Payout created",
+          user.id,
+        ]
+      );
+
+      await logAudit(tx, user, "PAYOUT_CREATED", "payout", id, {
         artist_id: artistId,
         amount_idr: amountIdr,
         status: initialStatus,
         payment_reference: paymentReference,
       });
 
-      db.exec("COMMIT;");
-      return NextResponse.json({ id: payoutId }, { status: 201 });
-    } catch (e) {
-      db.exec("ROLLBACK;");
-      throw e;
-    }
+      return id;
+    });
+
+    return NextResponse.json({ id: payoutId }, { status: 201 });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Failed to create payout" },

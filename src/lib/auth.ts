@@ -1,6 +1,5 @@
 import { cookies } from "next/headers";
-import type { DatabaseSync } from "node:sqlite";
-import { getDb } from "./db";
+import { getDb, type DbClient } from "./db";
 import {
   SESSION_COOKIE_NAME,
   signSessionToken,
@@ -18,7 +17,7 @@ export {
 };
 
 export async function getSessionUser(
-  dbOverride?: DatabaseSync
+  dbOverride?: DbClient
 ): Promise<SessionUser | null> {
   const cookieStore = await cookies();
   const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
@@ -27,49 +26,44 @@ export async function getSessionUser(
   const decoded = await verifySessionToken(token);
   if (!decoded) return null;
 
-  const db = dbOverride ?? getDb();
-  const row = db
-    .prepare(
-      "SELECT id, name, email, role, artist_id, is_active FROM users WHERE id = ? OR lower(email) = ?"
-    )
-    .get(decoded.id, decoded.email.trim().toLowerCase()) as
-    | {
-        id: number;
-        name: string;
-        email: string;
-        role: UserRole;
-        artist_id: number | null;
-        is_active: number;
-      }
-    | undefined;
+  const db = dbOverride ?? (await getDb());
+  const row = await db.get<{
+    id: number;
+    name: string;
+    email: string;
+    role: UserRole;
+    artist_id: number | null;
+    is_active: number;
+  }>(
+    "SELECT id, name, email, role, artist_id, is_active FROM users WHERE id = ? OR lower(email) = ?",
+    [decoded.id, decoded.email.trim().toLowerCase()]
+  );
 
   if (row) {
     if (!row.is_active) return null;
     return {
-      id: row.id,
+      id: Number(row.id),
       name: row.name,
       email: row.email,
       role: row.role,
-      artist_id: row.artist_id,
+      artist_id: row.artist_id ? Number(row.artist_id) : null,
     };
   }
 
-  // Re-hydrate verified JWT user into fresh serverless /tmp SQLite instances (e.g. Vercel).
   try {
-    const inserted = db
-      .prepare(
-        `INSERT INTO users (name, email, password_hash, role, artist_id, is_active)
-         VALUES (?, ?, 'jwt-rehydrated', ?, ?, 1)`
-      )
-      .run(
+    const inserted = await db.run(
+      `INSERT INTO users (name, email, password_hash, role, artist_id, is_active)
+       VALUES (?, ?, 'jwt-rehydrated', ?, ?, 1)`,
+      [
         decoded.name || decoded.email.split("@")[0],
         decoded.email.trim().toLowerCase(),
         decoded.role,
-        decoded.artist_id
-      );
+        decoded.artist_id,
+      ]
+    );
 
     return {
-      id: Number(inserted.lastInsertRowid),
+      id: inserted.lastInsertRowid,
       name: decoded.name || decoded.email.split("@")[0],
       email: decoded.email.trim().toLowerCase(),
       role: decoded.role,
@@ -94,26 +88,27 @@ export function canPerformSuperAdminAction(
   return Boolean(user && user.role === "super_admin");
 }
 
-export function logAudit(
-  db: DatabaseSync,
+export async function logAudit(
+  db: DbClient,
   actor: SessionUser | null,
   action: string,
   entityType: string,
   entityId: string | number,
   details: Record<string, unknown> = {},
   ipAddress = "127.0.0.1"
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.run(
     `INSERT INTO audit_logs (user_id, user_email, user_role, action, entity_type, entity_id, details_json, ip_address)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    actor?.id ?? null,
-    actor?.email ?? "system",
-    actor?.role ?? "system",
-    action,
-    entityType,
-    String(entityId),
-    JSON.stringify(details),
-    ipAddress
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      actor?.id ?? null,
+      actor?.email ?? "system",
+      actor?.role ?? "system",
+      action,
+      entityType,
+      String(entityId),
+      JSON.stringify(details),
+      ipAddress,
+    ]
   );
 }

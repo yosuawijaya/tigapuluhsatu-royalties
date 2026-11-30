@@ -9,13 +9,16 @@ export async function GET() {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const db = getDb();
-  const artist = db
-    .prepare("SELECT id, name, stage_name, email, country, bio FROM artists WHERE id = ?")
-    .get(user.artist_id);
-  const profile = db
-    .prepare("SELECT * FROM artist_profiles WHERE artist_id = ?")
-    .get(user.artist_id);
+  const db = await getDb();
+  const [artist, profile] = await Promise.all([
+    db.get(
+      "SELECT id, name, stage_name, email, country, bio FROM artists WHERE id = ?",
+      [user.artist_id]
+    ),
+    db.get("SELECT * FROM artist_profiles WHERE artist_id = ?", [
+      user.artist_id,
+    ]),
+  ]);
 
   return NextResponse.json({ user, artist, profile });
 }
@@ -26,7 +29,7 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   try {
     const body = await req.json();
     const action = String(body.action ?? "update_profile");
@@ -40,9 +43,10 @@ export async function PATCH(req: NextRequest) {
           { status: 400 }
         );
       }
-      const row = db
-        .prepare("SELECT password_hash FROM users WHERE id = ?")
-        .get(user.id) as { password_hash: string } | undefined;
+      const row = await db.get<{ password_hash: string }>(
+        "SELECT password_hash FROM users WHERE id = ?",
+        [user.id]
+      );
       if (!row || !bcrypt.compareSync(currentPassword, row.password_hash)) {
         return NextResponse.json(
           { error: "Current password is incorrect" },
@@ -50,31 +54,40 @@ export async function PATCH(req: NextRequest) {
         );
       }
       const hash = bcrypt.hashSync(newPassword, 10);
-      db.prepare(
-        "UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?"
-      ).run(hash, user.id);
-      logAudit(db, user, "ARTIST_PASSWORD_CHANGED", "user", user.id, {});
+      await db.run(
+        "UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?",
+        [hash, user.id]
+      );
+      await logAudit(db, user, "ARTIST_PASSWORD_CHANGED", "user", user.id, {});
       return NextResponse.json({ ok: true });
     }
 
-    db.prepare(
+    await db.run(
       `UPDATE artist_profiles
        SET phone = ?, bank_name = ?, bank_account_number = ?, bank_account_holder = ?,
            notification_email = ?, notification_payout = ?, notification_statement = ?,
            updated_at = datetime('now')
-       WHERE artist_id = ?`
-    ).run(
-      String(body.phone ?? ""),
-      String(body.bank_name ?? ""),
-      String(body.bank_account_number ?? ""),
-      String(body.bank_account_holder ?? ""),
-      body.notification_email ? 1 : 0,
-      body.notification_payout ? 1 : 0,
-      body.notification_statement ? 1 : 0,
-      user.artist_id
+       WHERE artist_id = ?`,
+      [
+        String(body.phone ?? ""),
+        String(body.bank_name ?? ""),
+        String(body.bank_account_number ?? ""),
+        String(body.bank_account_holder ?? ""),
+        body.notification_email ? 1 : 0,
+        body.notification_payout ? 1 : 0,
+        body.notification_statement ? 1 : 0,
+        user.artist_id,
+      ]
     );
 
-    logAudit(db, user, "ARTIST_PROFILE_UPDATED", "artist_profile", user.artist_id, {});
+    await logAudit(
+      db,
+      user,
+      "ARTIST_PROFILE_UPDATED",
+      "artist_profile",
+      user.artist_id,
+      {}
+    );
     return NextResponse.json({ ok: true });
   } catch (err) {
     return NextResponse.json(

@@ -14,42 +14,39 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const { searchParams } = new URL(req.url);
   const batchId = searchParams.get("batchId");
 
   if (batchId) {
-    const batch = db
-      .prepare(
+    const [batch, rows] = await Promise.all([
+      db.get(
         `SELECT ib.*, d.name AS distributor_name, u.name AS uploaded_by_name
          FROM import_batches ib
          JOIN distributors d ON d.id = ib.distributor_id
          LEFT JOIN users u ON u.id = ib.uploaded_by
-         WHERE ib.id = ?`
-      )
-      .get(Number(batchId));
-    const rows = db
-      .prepare(
-        "SELECT * FROM import_rows WHERE batch_id = ? ORDER BY row_number ASC LIMIT 200"
-      )
-      .all(Number(batchId));
+         WHERE ib.id = ?`,
+        [Number(batchId)]
+      ),
+      db.all(
+        "SELECT * FROM import_rows WHERE batch_id = ? ORDER BY row_number ASC LIMIT 200",
+        [Number(batchId)]
+      ),
+    ]);
     return NextResponse.json({ batch, rows });
   }
 
-  const distributors = db
-    .prepare("SELECT * FROM distributors WHERE is_active = 1 ORDER BY name ASC")
-    .all();
-
-  const batches = db
-    .prepare(
+  const [distributors, batches] = await Promise.all([
+    db.all("SELECT * FROM distributors WHERE is_active = 1 ORDER BY name ASC"),
+    db.all(
       `SELECT ib.*, d.name AS distributor_name, u.name AS uploaded_by_name
        FROM import_batches ib
        JOIN distributors d ON d.id = ib.distributor_id
        LEFT JOIN users u ON u.id = ib.uploaded_by
        ORDER BY ib.id DESC
        LIMIT 30`
-    )
-    .all();
+    ),
+  ]);
 
   return NextResponse.json({ distributors, batches });
 }
@@ -63,7 +60,7 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const action = String(body.action ?? "preview");
-    const db = getDb();
+    const db = await getDb();
 
     if (action === "guess_mapping") {
       const headers = Array.isArray(body.headers)
@@ -87,7 +84,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const summary = validateAndPreviewRows(db, rows, mapping, {
+    const summary = await validateAndPreviewRows(db, rows, mapping, {
       defaultPeriod,
       exchangeRate,
       autoCreateCatalog,
@@ -113,7 +110,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const result = commitImportBatch(db, {
+      const result = await commitImportBatch(db, {
         filename,
         distributorId,
         reportingPeriod,
@@ -124,7 +121,7 @@ export async function POST(req: NextRequest) {
         autoCreateCatalog,
       });
 
-      logAudit(db, user, "CSV_IMPORT_CONFIRMED", "import_batch", result.batchId, {
+      await logAudit(db, user, "CSV_IMPORT_CONFIRMED", "import_batch", result.batchId, {
         filename,
         distributor_id: distributorId,
         imported_rows: result.importedCount,
